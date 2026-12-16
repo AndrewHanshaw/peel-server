@@ -2,21 +2,23 @@ import { createHash, timingSafeEqual } from 'node:crypto';
 import express from 'express';
 import { createStore } from './lib/store.js';
 import { createTwitch, TwitchError } from './lib/twitch.js';
+import { createKick, KickError } from './lib/kick.js';
 
 const invalid = { error: 'Invalid or missing channel name' };
 const failed = { error: 'Failed to resolve channel' };
 const digest = value => createHash('sha256').update(value).digest();
 
-function login(value) {
+function login(value, platform = 'twitch') {
   const name = typeof value === 'string' && value.trim();
-  return name && /^[A-Za-z0-9_]{1,25}$/.test(name) ? name.toLowerCase() : null;
+  const valid = platform === 'kick' ? /^[A-Za-z0-9_-]{1,25}$/ : /^[A-Za-z0-9_]{1,25}$/;
+  return name && valid.test(name) ? name.toLowerCase() : null;
 }
 
 function throttled(res, seconds) {
   return res.set('Retry-After', String(seconds)).status(429).json({ error: 'Too many requests' });
 }
 
-export function createApp({ store = createStore(), lookup = createTwitch(), env = process.env } = {}) {
+export function createApp({ store = createStore(), lookup = createTwitch(), kickLookup = createKick(), env = process.env } = {}) {
   const app = express();
   app.disable('x-powered-by');
   app.get('/health', (_req, res) => res.json({ status: 'ok' }));
@@ -33,47 +35,50 @@ export function createApp({ store = createStore(), lookup = createTwitch(), env 
     if (req.method !== 'POST') return res.set('Allow', 'POST, OPTIONS').status(405).json({ error: 'Method not allowed' });
     const start = Date.now();
     res.on('finish', () => console.info('resolve', {
-      name: res.locals.name, cache: res.locals.cache, status: res.statusCode, ms: Date.now() - start
+      platform: res.locals.platform, name: res.locals.name, cache: res.locals.cache, status: res.statusCode, ms: Date.now() - start
     }));
     next();
   });
 
   app.post(resolve, express.json({ limit: '2kb' }), async (req, res) => {
-    const name = login(req.body?.name ?? req.query.name);
+    const platform = req.body?.platform ?? 'twitch';
+    if (platform !== 'twitch' && platform !== 'kick') return res.status(400).json({ error: 'Invalid platform' });
+    const name = login(req.body?.name ?? req.query.name, platform);
     if (!name) return res.status(400).json(invalid);
     res.locals.name = name;
+    res.locals.platform = platform;
     const ip = (env.VERCEL === '1' && req.get('x-vercel-forwarded-for')) || req.socket.remoteAddress;
     const ipDelay = await store.limit(`ip:${digest(ip).toString('hex')}`, 100);
     if (ipDelay) return throttled(res, ipDelay);
 
     async function serveCached() {
-      const row = await store.cached(name);
+      const row = await store.cached(name, platform);
       if (!row) return false;
       res.locals.cache = 'hit';
-      res.json({ ...row, cached: true });
+      res.json(platform === 'kick' ? { ...row, platform, cached: true } : { ...row, cached: true });
       return true;
     }
     if (await serveCached()) return;
     res.locals.cache = 'miss';
-    const delay = await store.limit(`channel:${name}`, 1);
+    const delay = await store.limit(platform === 'twitch' ? `channel:${name}` : `channel:kick:${name}`, 1);
     if (delay) {
       if (!(await serveCached())) throttled(res, delay);
       return;
     }
     let user;
     try {
-      user = await lookup(name);
+      user = await (platform === 'kick' ? kickLookup(name) : lookup(name));
     } catch (error) {
-      if (!(error instanceof TwitchError)) throw error;
+      if (!(error instanceof TwitchError) && !(error instanceof KickError)) throw error;
       if (await serveCached()) return;
       if (error.status === 429) return throttled(res, error.retryAfter);
       return res.status(503).json(failed);
     }
     if (!user) return res.status(404).json({ error: 'Channel not found', name });
     const start = Date.now();
-    const row = await store.save(user);
+    const row = await store.save(user, platform);
     console.info('cache_store', { ms: Date.now() - start });
-    return res.json({ ...row, cached: false });
+    return res.json(platform === 'kick' ? { ...row, platform, cached: false } : { ...row, cached: false });
   });
 
   app.delete('/api/channels/:name', async (req, res) => {
@@ -81,9 +86,11 @@ export function createApp({ store = createStore(), lookup = createTwitch(), env 
     if (!timingSafeEqual(digest(req.get('Authorization') ?? ''), digest(`Bearer ${env.ADMIN_TOKEN}`))) {
       return res.sendStatus(401);
     }
-    const name = login(req.params.name);
+    const platform = req.query.platform ?? 'twitch';
+    if (platform !== 'twitch' && platform !== 'kick') return res.status(400).json({ error: 'Invalid platform' });
+    const name = login(req.params.name, platform);
     if (!name) return res.status(400).json(invalid);
-    if (!(await store.remove(name))) return res.status(404).json({ error: 'Channel not found', name });
+    if (!(await store.remove(name, platform))) return res.status(404).json({ error: 'Channel not found', name });
     return res.sendStatus(204);
   });
 
