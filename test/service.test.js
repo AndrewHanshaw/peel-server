@@ -32,6 +32,23 @@ test('health and invalid inputs do not require a database or Twitch', async t =>
   }
 });
 
+test('channel deletion is unavailable even with an admin token', async t => {
+  const cached = { name: 'peel', id: '18', resolvedAt: '2026-01-01T00:00:00.000Z' };
+  const { base, post } = await serve(t, {
+    env: { ADMIN_TOKEN: 'test-only' },
+    store: { limit: async () => 0, cached: async () => cached }
+  });
+  for (const suffix of ['', '?platform=kick']) {
+    const response = await fetch(`${base}/api/channels/peel${suffix}`, {
+      method: 'DELETE', headers: { Authorization: 'Bearer test-only' }
+    });
+    assert.equal(response.status, 404);
+  }
+  assert.equal((await fetch(`${base}/api/channels/resolve`, { method: 'DELETE' })).status, 405);
+  assert.deepEqual(await (await post('peel')).json(), { ...cached, cached: true });
+  assert.deepEqual(await (await post('peel', 'kick')).json(), { ...cached, platform: 'kick', cached: true });
+});
+
 test('upstream failures recheck the cache; only genuine misses become 404', async t => {
   let error = new TwitchError(503), fallback;
   let reads = 0;
@@ -134,7 +151,7 @@ test('Kick rate limits and invalid IDs surface as errors', async () => {
     error => error instanceof KickError && error.status === 503);
 });
 
-test('Postgres-backed HTTP contract, invalidation and shared quotas', {
+test('Postgres-backed HTTP contract and shared quotas', {
   skip: !process.env.TEST_DATABASE_URL && 'set TEST_DATABASE_URL to run with PostgreSQL'
 }, async t => {
   const url = new URL(process.env.TEST_DATABASE_URL);
@@ -151,8 +168,8 @@ test('Postgres-backed HTTP contract, invalidation and shared quotas', {
   const getUrl = () => url.toString();
   const store = createStore(getUrl);
   let calls = 0;
-  const { post, base } = await serve(t, {
-    store, env: { ADMIN_TOKEN: 'test-only' }, lookup: async name => {
+  const { post } = await serve(t, {
+    store, lookup: async name => {
       calls++;
       return name === 'ghost' ? null : { id: '1234567890123456789', login: name, display_name: 'GrayFruit' };
     },
@@ -171,9 +188,6 @@ test('Postgres-backed HTTP contract, invalidation and shared quotas', {
   assert.equal(kick.cached, false);
   assert.equal((await (await post('grayfruit', 'kick')).json()).cached, true);
   assert.equal((await (await post('grayfruit')).json()).id, '1234567890123456789');
-  const kickTarget = `${base}/api/channels/grayfruit?platform=kick`;
-  assert.equal((await fetch(kickTarget, { method: 'DELETE', headers: { Authorization: 'Bearer test-only' } })).status, 204);
-  assert.equal((await (await post('grayfruit')).json()).cached, true);
   const { rows: [row] } = await db.query('SELECT display_name, last_used_at >= updated_at AS touched FROM channels');
   assert.deepEqual(row, { display_name: 'GrayFruit', touched: true });
   const missing = await post('ghost');
@@ -181,10 +195,6 @@ test('Postgres-backed HTTP contract, invalidation and shared quotas', {
   assert.deepEqual(await missing.json(), { name: 'ghost', error: 'Channel not found' });
   assert.equal((await post('ghost')).status, 429);
   assert.equal(calls, 2);
-  const target = `${base}/api/channels/grayfruit`;
-  assert.equal((await fetch(target, { method: 'DELETE' })).status, 401);
-  assert.equal((await fetch(target, { method: 'DELETE', headers: { Authorization: 'Bearer test-only' } })).status, 204);
-  assert.equal((await (await post('grayfruit')).json()).cached, false);
   const stores = [store, createStore(getUrl)];
   const delays = await Promise.all(Array.from({ length: 101 }, (_, i) => stores[i % 2].limit('ip:quota', 100)));
   assert.equal(delays.filter(d => d === 0).length, 100);

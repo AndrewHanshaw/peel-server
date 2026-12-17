@@ -1,4 +1,4 @@
-import { createHash, timingSafeEqual } from 'node:crypto';
+import { createHash } from 'node:crypto';
 import express from 'express';
 import { createStore } from './lib/store.js';
 import { createTwitch, TwitchError } from './lib/twitch.js';
@@ -25,7 +25,6 @@ export function createApp({ store = createStore(), lookup = createTwitch(), kick
 
   const resolve = '/api/channels/resolve';
   app.all(resolve, (req, res, next) => {
-    if (req.method === 'DELETE') return next();
     res.set('Cache-Control', 'no-store').vary('Origin');
     if (env.CORS_ORIGIN && req.get('Origin') === env.CORS_ORIGIN) {
       res.set({ 'Access-Control-Allow-Origin': env.CORS_ORIGIN, 'Access-Control-Allow-Methods': 'POST, OPTIONS',
@@ -79,19 +78,6 @@ export function createApp({ store = createStore(), lookup = createTwitch(), kick
     const row = await store.save(user, platform);
     console.info('cache_store', { ms: Date.now() - start });
     return res.json(platform === 'kick' ? { ...row, platform, cached: false } : { ...row, cached: false });
-  });
-
-  app.delete('/api/channels/:name', async (req, res) => {
-    if (!env.ADMIN_TOKEN) return res.status(404).json({ error: 'Not found' });
-    if (!timingSafeEqual(digest(req.get('Authorization') ?? ''), digest(`Bearer ${env.ADMIN_TOKEN}`))) {
-      return res.sendStatus(401);
-    }
-    const platform = req.query.platform ?? 'twitch';
-    if (platform !== 'twitch' && platform !== 'kick') return res.status(400).json({ error: 'Invalid platform' });
-    const name = login(req.params.name, platform);
-    if (!name) return res.status(400).json(invalid);
-    if (!(await store.remove(name, platform))) return res.status(404).json({ error: 'Channel not found', name });
-    return res.sendStatus(204);
   });
 
   app.use((err, _req, res, next) => {
